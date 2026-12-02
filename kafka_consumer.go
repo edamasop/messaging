@@ -12,6 +12,10 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ============== CONFIGURATION ==============
@@ -481,6 +485,21 @@ func (c *KafkaConsumer) GetMetrics() ConsumerMetrics {
 func (c *KafkaConsumer) processMessage(ctx context.Context, msg kafka.Message) {
 	startTime := time.Now()
 
+	ctx = extractTraceHeaders(ctx, msg.Headers)
+	ctx, span := otel.Tracer("kafka").Start(ctx, "kafka.consume "+msg.Topic,
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.operation", "process"),
+			attribute.String("messaging.destination.name", msg.Topic),
+			attribute.String("messaging.consumer.group.name", c.config.GroupID),
+			attribute.Int("messaging.kafka.partition", msg.Partition),
+			attribute.Int64("messaging.kafka.offset", msg.Offset),
+			attribute.String("messaging.message.key", string(msg.Key)),
+		),
+	)
+	defer span.End()
+
 	c.logInfo(
 		"Received message from topic %s, partition %d, offset %d",
 		msg.Topic,
@@ -492,6 +511,8 @@ func (c *KafkaConsumer) processMessage(ctx context.Context, msg kafka.Message) {
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
 		c.logErr("Failed to unmarshal event: %v | Raw: %s", err, string(msg.Value))
 		c.metrics.recordError(err)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 
 		if c.config.EnableDLQ {
 			c.sendToDLQ(rawEventFallback(msg.Value), err, 0, msg.Value)
@@ -500,6 +521,8 @@ func (c *KafkaConsumer) processMessage(ctx context.Context, msg kafka.Message) {
 		c.commitAfterProcessing(msg)
 		return
 	}
+
+	span.SetAttributes(attribute.String("messaging.message.type", event.Type))
 
 	c.mu.RLock()
 	handlers := append([]EventHandler(nil), c.handlers[event.Type]...)
@@ -513,11 +536,17 @@ func (c *KafkaConsumer) processMessage(ctx context.Context, msg kafka.Message) {
 	}
 
 	for _, handler := range handlers {
-		if err := c.executeHandler(ctx, event, handler); err != nil {
+		result := c.executeHandler(ctx, event, handler)
+
+		// Attributes returned by the handler (or its WithEventAttributes
+		// decorator) enrich the consumer span, whether it succeeded or failed.
+		span.SetAttributes(toOTelAttributes(result.Attributes)...)
+
+		if result.Err != nil {
 			// A shutdown in the middle of a retry is not a failure of the
 			// event: leave the offset uncommitted so the message is redelivered
 			// to the next instance instead of being parked in the DLQ.
-			if errors.Is(err, errConsumerStopping) {
+			if errors.Is(result.Err, errConsumerStopping) {
 				c.logInfo(
 					"Consumer stopping; leaving event %s (topic=%s partition=%d offset=%d) uncommitted for redelivery",
 					event.Type, msg.Topic, msg.Partition, msg.Offset,
@@ -525,10 +554,12 @@ func (c *KafkaConsumer) processMessage(ctx context.Context, msg kafka.Message) {
 				return
 			}
 
-			c.metrics.recordError(err)
+			c.metrics.recordError(result.Err)
+			span.RecordError(result.Err)
+			span.SetStatus(codes.Error, result.Err.Error())
 
 			if c.config.EnableDLQ {
-				c.sendToDLQ(event, err, c.config.MaxRetries+1, msg.Value)
+				c.sendToDLQ(event, result.Err, c.config.MaxRetries+1, msg.Value)
 			}
 
 			c.commitAfterProcessing(msg)
@@ -550,9 +581,9 @@ func (c *KafkaConsumer) executeHandler(
 	ctx context.Context,
 	event Event,
 	handler EventHandler,
-) error {
+) HandlerResult {
 
-	var lastErr error
+	var last HandlerResult
 
 	for attempt := 0; attempt <= c.config.MaxRetries; attempt++ {
 
@@ -571,32 +602,34 @@ func (c *KafkaConsumer) executeHandler(
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
-				return errConsumerStopping
+				return HandlerResult{Retry: true, Err: errConsumerStopping}
 			case <-c.shutdownCh:
-				return errConsumerStopping
+				return HandlerResult{Retry: true, Err: errConsumerStopping}
 			}
 		}
 
-		retry, err := handler(event.Data)
-		if err == nil {
-			return nil
+		result := handler(ctx, event.Data)
+		if result.Err == nil {
+			return result
 		}
 
-		lastErr = err
+		// Keep the attributes of the failed attempt: they usually contain the
+		// order/payment id that makes the failure searchable.
+		last = result
 
 		c.logErr(
 			"Handler failed for event %s (attempt %d): %v",
 			event.Type,
 			attempt+1,
-			err,
+			result.Err,
 		)
 
-		if !retry {
+		if !result.Retry {
 			break
 		}
 	}
 
-	return lastErr
+	return last
 }
 
 // commitAfterProcessing commits the offset once the handler outcome is known.
@@ -642,9 +675,10 @@ func (c *KafkaConsumer) sendToDLQ(event Event, err error, attempts int, raw []by
 
 	if c.dlqWriter == nil {
 		c.dlqWriter = &kafka.Writer{
-			Addr:     kafka.TCP(splitServers(c.config.BootstrapServers)...),
-			Topic:    c.config.DLQTopic,
-			Balancer: &kafka.LeastBytes{},
+			Addr:                   kafka.TCP(splitServers(c.config.BootstrapServers)...),
+			Topic:                  c.config.DLQTopic,
+			Balancer:               &kafka.LeastBytes{},
+			AllowAutoTopicCreation: true,
 		}
 	}
 
