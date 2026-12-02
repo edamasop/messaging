@@ -13,6 +13,10 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ============== CONFIGURATION ==============
@@ -395,12 +399,35 @@ func (p *KafkaProducer) publish(ctx context.Context, key, eventType string, payl
 		return fmt.Errorf("messaging: no topic resolved for event type %q", eventType)
 	}
 
-	return p.writer.WriteMessages(ctx, kafka.Message{
-		Topic: topic,
-		Key:   []byte(key),
-		Value: payload,
-		Time:  time.Now(),
+	ctx, span := otel.Tracer("kafka").Start(ctx, "kafka.produce "+topic,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.operation", "publish"),
+			attribute.String("messaging.destination.name", topic),
+			attribute.String("messaging.message.type", eventType),
+			attribute.String("messaging.message.key", key),
+		),
+	)
+	defer span.End()
+
+	// The producer span is the parent of the consumer span on the other side:
+	// inject its traceparent into the message headers.
+	headers := injectTraceHeaders(ctx)
+
+	err := p.writer.WriteMessages(ctx, kafka.Message{
+		Topic:   topic,
+		Key:     []byte(key),
+		Value:   payload,
+		Time:    time.Now(),
+		Headers: headers,
 	})
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+
+	return err
 }
 
 // marshalEvent wraps data in the shared Event envelope ({type, data}) so
