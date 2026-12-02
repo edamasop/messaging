@@ -2,7 +2,6 @@ package messaging
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -62,9 +61,6 @@ type Consumer interface {
 	// routed to a Dead Letter Queue).
 	GetMetrics() ConsumerMetrics
 }
-
-// EventHandler returns (shouldRetry bool, error)
-type EventHandler func(json.RawMessage) (bool, error)
 
 // DeadLetterHandler handles messages that failed all retries
 type DeadLetterHandler func(event Event, originalError error, attempts int) error
