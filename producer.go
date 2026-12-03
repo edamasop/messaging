@@ -28,6 +28,11 @@ type Producer interface {
 	// order ID rather than event type).
 	ProduceKey(ctx context.Context, key string, eventType string, data interface{}) error
 
+	// ProduceEvent publishes an already-enveloped event. Outbox pollers use
+	// this to preserve the event ID, correlation ID and causation ID written
+	// by the business transaction.
+	ProduceEvent(ctx context.Context, key string, event Event) error
+
 	// ProduceAsync enqueues an event without blocking for the broker ack.
 	// callback (may be nil) is invoked exactly once, from a worker
 	// goroutine, with the result. If the internal queue is full,
