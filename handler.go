@@ -2,7 +2,6 @@ package messaging
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -24,22 +23,23 @@ type HandlerResult struct {
 	Attributes []Attribute
 }
 
-// EventHandler processes one event payload. The context carries the trace
-// context extracted from the Kafka message.
-type EventHandler func(context.Context, json.RawMessage) HandlerResult
+// EventHandler processes one event envelope. The context carries the trace
+// context extracted from the Kafka message; the Event carries the event id and
+// correlation metadata used by inbox deduplication and causality.
+type EventHandler func(context.Context, Event) HandlerResult
 
 // WithEventAttributes decorates a handler with attributes extracted from the
 // incoming payload. Extractors run after the handler so that result attributes
 // are kept as well; extraction happens even when the handler fails, which
 // makes failed events searchable by business id.
 func WithEventAttributes(
-	extract func(json.RawMessage) []Attribute,
+	extract func(Event) []Attribute,
 	next EventHandler,
 ) EventHandler {
-	return func(ctx context.Context, data json.RawMessage) HandlerResult {
-		result := next(ctx, data)
+	return func(ctx context.Context, event Event) HandlerResult {
+		result := next(ctx, event)
 		if extract != nil {
-			result.Attributes = append(extract(data), result.Attributes...)
+			result.Attributes = append(extract(event), result.Attributes...)
 		}
 
 		return result

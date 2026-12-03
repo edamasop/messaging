@@ -608,7 +608,7 @@ func (c *KafkaConsumer) executeHandler(
 			}
 		}
 
-		result := handler(ctx, event.Data)
+		result := handler(ctx, event)
 		if result.Err == nil {
 			return result
 		}

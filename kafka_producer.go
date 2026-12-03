@@ -75,6 +75,7 @@ type asyncJob struct {
 	ctx       context.Context
 	key       string
 	eventType string
+	eventID   string
 	payload   []byte
 	callback  func(error)
 }
@@ -180,44 +181,54 @@ func NewKafkaProducer(cfg ProducerConfig) (*KafkaProducer, error) {
 // ============== PUBLIC METHODS ==============
 
 func (p *KafkaProducer) Produce(ctx context.Context, eventType string, data interface{}) error {
-	if p.closed.Load() {
-		return ErrProducerClosed
-	}
-
-	payload, err := marshalEvent(eventType, data)
+	raw, err := rawData(data)
 	if err != nil {
 		return fmt.Errorf("messaging: marshal event %q: %w", eventType, err)
 	}
 
-	if err := p.publish(ctx, "", eventType, payload); err != nil {
-		p.metrics.recordError(err)
-		p.logErr("Failed to produce event %s: %v", eventType, err)
-		return err
-	}
-
-	p.metrics.recordSuccess()
-	p.logInfo("Produced event %s with empty key", eventType)
-	return nil
+	return p.ProduceEvent(ctx, "", Event{Type: eventType, Data: raw})
 }
 
 func (p *KafkaProducer) ProduceKey(ctx context.Context, key string, eventType string, data interface{}) error {
-	if p.closed.Load() {
-		return ErrProducerClosed
-	}
-
-	payload, err := marshalEvent(eventType, data)
+	raw, err := rawData(data)
 	if err != nil {
 		return fmt.Errorf("messaging: marshal event %q: %w", eventType, err)
 	}
 
-	if err := p.publish(ctx, key, eventType, payload); err != nil {
+	return p.ProduceEvent(ctx, key, Event{Type: eventType, Data: raw})
+}
+
+func (p *KafkaProducer) ProduceEvent(ctx context.Context, key string, event Event) error {
+	if p.closed.Load() {
+		return ErrProducerClosed
+	}
+
+	if event.ID == "" {
+		event.ID = NewEventID()
+	}
+	if event.OccurredAt.IsZero() {
+		event.OccurredAt = time.Now().UTC()
+	}
+	if event.Version == 0 {
+		event.Version = 1
+	}
+	if event.Type == "" {
+		return fmt.Errorf("messaging: event type is required")
+	}
+
+	payload, err := marshalEventEnvelope(event)
+	if err != nil {
+		return fmt.Errorf("messaging: marshal event %q: %w", event.Type, err)
+	}
+
+	if err := p.publish(ctx, key, event.Type, event.ID, payload); err != nil {
 		p.metrics.recordError(err)
-		p.logErr("Failed to produce event %s: %v", eventType, err)
+		p.logErr("Failed to produce event %s: %v", event.Type, err)
 		return err
 	}
 
 	p.metrics.recordSuccess()
-	p.logInfo("Produced event %s (key=%s)", eventType, key)
+	p.logInfo("Produced event %s (id=%s, key=%s)", event.Type, event.ID, key)
 	return nil
 }
 
@@ -229,7 +240,24 @@ func (p *KafkaProducer) ProduceAsync(ctx context.Context, key string, eventType 
 		return
 	}
 
-	payload, err := marshalEvent(eventType, data)
+	raw, rawErr := rawData(data)
+	if rawErr != nil {
+		wrapped := fmt.Errorf("messaging: marshal event %q: %w", eventType, rawErr)
+		p.metrics.recordError(wrapped)
+		if callback != nil {
+			callback(wrapped)
+		}
+		return
+	}
+
+	event := Event{
+		ID:         NewEventID(),
+		Type:       eventType,
+		Version:    1,
+		OccurredAt: time.Now().UTC(),
+		Data:       raw,
+	}
+	payload, err := marshalEventEnvelope(event)
 	if err != nil {
 		wrapped := fmt.Errorf("messaging: marshal event %q: %w", eventType, err)
 		p.metrics.recordError(wrapped)
@@ -239,7 +267,7 @@ func (p *KafkaProducer) ProduceAsync(ctx context.Context, key string, eventType 
 		return
 	}
 
-	job := asyncJob{ctx: ctx, key: key, eventType: eventType, payload: payload, callback: callback}
+	job := asyncJob{ctx: ctx, key: key, eventType: eventType, eventID: event.ID, payload: payload, callback: callback}
 
 	p.asyncWG.Add(1)
 	select {
@@ -374,7 +402,7 @@ func (p *KafkaProducer) runJob(job asyncJob) {
 		defer cancel()
 	}
 
-	err := p.publish(ctx, job.key, job.eventType, job.payload)
+	err := p.publish(ctx, job.key, job.eventType, job.eventID, job.payload)
 	if err != nil {
 		p.metrics.recordError(err)
 		p.logErr("Async produce failed for event %s: %v", job.eventType, err)
@@ -388,7 +416,7 @@ func (p *KafkaProducer) runJob(job asyncJob) {
 	}
 }
 
-func (p *KafkaProducer) publish(ctx context.Context, key, eventType string, payload []byte) error {
+func (p *KafkaProducer) publish(ctx context.Context, key, eventType, eventID string, payload []byte) error {
 	topic := p.config.Topic
 	if p.config.TopicRouter != nil {
 		if t := p.config.TopicRouter(eventType); t != "" {
@@ -407,6 +435,7 @@ func (p *KafkaProducer) publish(ctx context.Context, key, eventType string, payl
 			attribute.String("messaging.destination.name", topic),
 			attribute.String("messaging.message.type", eventType),
 			attribute.String("messaging.message.key", key),
+			attribute.String("messaging.message.id", eventID),
 		),
 	)
 	defer span.End()
@@ -430,29 +459,28 @@ func (p *KafkaProducer) publish(ctx context.Context, key, eventType string, payl
 	return err
 }
 
-// marshalEvent wraps data in the shared Event envelope ({type, data}) so
-// it's symmetric with what KafkaConsumer.processMessage expects to
-// unmarshal. Avoids double-encoding if the caller already hands us
-// pre-marshalled bytes.
-func marshalEvent(eventType string, data interface{}) ([]byte, error) {
-	var raw json.RawMessage
-
+// rawData normalizes the flexible Produce/ProduceKey input to JSON.
+func rawData(data interface{}) (json.RawMessage, error) {
 	switch v := data.(type) {
 	case nil:
-		raw = json.RawMessage("null")
+		return json.RawMessage("null"), nil
 	case json.RawMessage:
-		raw = v
+		return v, nil
 	case []byte:
-		raw = json.RawMessage(v)
+		return json.RawMessage(v), nil
 	default:
 		b, err := json.Marshal(data)
 		if err != nil {
 			return nil, err
 		}
-		raw = b
+		return b, nil
 	}
+}
 
-	return json.Marshal(Event{Type: eventType, Data: raw})
+// marshalEventEnvelope encodes the whole event metadata, not just the business
+// payload, so consumers can deduplicate by Event.ID and build causality links.
+func marshalEventEnvelope(event Event) ([]byte, error) {
+	return json.Marshal(event)
 }
 
 func (c *KafkaProducer) logInfo(format string, v ...interface{}) {
